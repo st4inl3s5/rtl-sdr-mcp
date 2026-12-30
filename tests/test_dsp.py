@@ -115,6 +115,20 @@ def test_demodulate_iq_analog_am_and_fm():
     assert abs(dom_fm - f_audio) < 40.0
 
 
+def test_demodulate_iq_analog_am_zero_offset():
+    fs = 240e3
+    t = np.arange(int(fs * 0.5)) / fs
+    f_audio = 1000.0
+    msg = np.sin(2 * np.pi * f_audio * t)
+    # Centered AM (0 Hz offset): mean removal would strip the carrier and double f_audio to 2 kHz
+    iq_am = (1.0 + 0.5 * msg).astype(np.complex64)
+    a_am, rate_am, meta_am = s.demodulate_iq_analog(iq_am, fs, offset_hz=0.0, mode="am", bw_hz=12e3)
+    freqs_am = np.fft.rfftfreq(a_am.size, d=1.0 / rate_am)
+    dom_am = freqs_am[np.argmax(np.abs(np.fft.rfft(a_am * np.hanning(a_am.size))))]
+    assert meta_am["mode"] == "am"
+    assert abs(dom_am - f_audio) < 40.0
+
+
 def test_demodulate_iq_analog_wfm():
     fs = 480e3
     t = np.arange(int(fs * 0.4)) / fs
@@ -244,6 +258,81 @@ def test_demodulate_iq_digital_short_ook_burst():
     assert stats["mode_detected"] == "ook"
     assert stats["bursts_count"] == 1
     assert stats["bursts"][0]["bits"] == pattern
+
+
+def test_demodulate_iq_digital_sparse_ook_burst():
+    # 3.0 s @ 2.4 MSPS with a single 16-bit 2 kbaud frame (~8 ms, ~0.27% duty) at +15 kHz offset
+    fs = 2.4e6
+    baud = 2000
+    spb = int(fs / baud)
+    pattern = "1010110010110101"
+    total = int(fs * 3.0)
+    env = np.zeros(total, dtype=np.float32)
+    start = int(fs * 1.4)
+    wave = np.repeat(np.array([int(c) for c in pattern], dtype=np.float32), spb)
+    env[start: start + wave.size] = wave
+    t = np.arange(total, dtype=np.float64) / fs
+    rng = np.random.default_rng(101)
+    noise = 0.02 * (rng.normal(size=total).astype(np.float32) + 1j * rng.normal(size=total).astype(np.float32))
+    iq = (env * np.exp(2j * np.pi * 15e3 * t)).astype(np.complex64) + noise
+
+    stats, _, _, _ = s.demodulate_iq_digital(iq, fs, offset_hz=15e3, mode="auto", bw_hz=40e3)
+    assert stats["signal_detected"] is True
+    assert stats["mode_detected"] == "ook"
+    assert abs(stats["baud_rate"] - baud) / baud < 0.15
+    assert stats["bursts_count"] == 1
+    assert stats["bursts"][0]["bits"] == pattern
+    assert stats["bursts"][0]["truncated"] is False
+
+
+def test_demodulate_iq_digital_long_capture_sparse_ook():
+    # 10.0 s capture with a single 16-bit 2 kbaud frame (~8 ms, ~0.045% ON duty — below p99.9)
+    fs = 240e3
+    baud = 2000
+    spb = int(fs / baud)
+    pattern = "1010110010110101"
+    total = int(fs * 10.0)
+    env = np.zeros(total, dtype=np.float32)
+    start = int(fs * 5.0)
+    wave = np.repeat(np.array([int(c) for c in pattern], dtype=np.float32), spb)
+    env[start: start + wave.size] = wave
+    t = np.arange(total, dtype=np.float64) / fs
+    rng = np.random.default_rng(103)
+    noise = 0.02 * (rng.normal(size=total).astype(np.float32) + 1j * rng.normal(size=total).astype(np.float32))
+    iq = (env * np.exp(2j * np.pi * 15e3 * t)).astype(np.complex64) + noise
+
+    stats, _, _, _ = s.demodulate_iq_digital(iq, fs, offset_hz=15e3, mode="auto", bw_hz=40e3)
+    assert stats["signal_detected"] is True
+    assert stats["mode_detected"] == "ook"
+    assert abs(stats["baud_rate"] - baud) / baud < 0.15
+    assert stats["bursts_count"] == 1
+    assert stats["bursts"][0]["bits"] == pattern
+
+
+def test_demodulate_iq_digital_long_continuous_fsk():
+    # 3.0 s continuous 2-FSK @ 2400 baud = 7200 bits (> 2048 cap)
+    fs = 240e3
+    baud = 2400
+    spb = int(fs / baud)
+    dev = 10e3
+    pattern = "1010110011100101"
+    reps = int(np.ceil((fs * 3.0) / (len(pattern) * spb)))
+    sym = np.repeat(np.array([1.0 if c == "1" else -1.0 for c in pattern * reps], dtype=np.float64), spb)
+    sym = sym[: int(fs * 3.0)]
+    phase = 2 * np.pi * np.cumsum(sym * dev) / fs
+    rng = np.random.default_rng(102)
+    iq = (np.exp(1j * phase) + 0.03 * (rng.normal(size=sym.size) + 1j * rng.normal(size=sym.size))).astype(np.complex64)
+
+    stats, _, _, _ = s.demodulate_iq_digital(iq, fs, offset_hz=0.0, mode="auto", bw_hz=60e3)
+    assert stats["signal_detected"] is True
+    assert stats["mode_detected"] == "fsk"
+    assert stats["bursts_count"] >= 1
+    b0 = stats["bursts"][0]
+    assert b0["truncated"] is True
+    assert b0["total_bits"] > 2048
+    assert b0["bit_count"] == 2048
+    assert len(b0["bits"]) == 2048
+    assert pattern in b0["bits"]
 
 
 def test_scan_tv_channels_flags_analog_and_wideband():

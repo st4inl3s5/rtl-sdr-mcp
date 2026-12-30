@@ -598,8 +598,8 @@ def demodulate_iq_analog(
     z = np.asarray(iq, dtype=np.complex64)
     if z.size < 2:
         raise ValueError("Not enough IQ samples for analog demodulation.")
-    if mode != "cw":
-        z = z - np.mean(z)  # remove DC spike
+    if mode not in ("cw", "am"):
+        z = z - np.mean(z)  # remove DC spike (skip for CW/AM where carrier may sit at 0 Hz)
     if abs(offset_hz) > 0.5:
         n = np.arange(z.size, dtype=np.float64)
         z = (z * np.exp(-2j * np.pi * offset_hz * n / fs)).astype(np.complex64)
@@ -731,11 +731,17 @@ def demodulate_iq_digital(
     env_low = float(np.percentile(env_sm, 20))
     env_med = float(np.median(env_sm))
     noise_ref = min(env_med, env_low * 1.25)
-    env_peak = float(np.percentile(env_sm, 99.9))
+    # ~200 us block-averaged envelope + 0.8 ms order statistic catches ultra-sparse OOK frames
+    # regardless of capture length while ignoring isolated sub-ms EMI/startup clicks
+    blk_len = max(5, min(63, int(round(ch_fs * 200e-6)) | 1))
+    env_blk = np.convolve(env, np.ones(blk_len, dtype=np.float32) / blk_len, mode="same")
+    k_on = min(max(12, int(round(ch_fs * 0.0008))), max(1, env_blk.size // 4))
+    env_peak = float(np.partition(env_blk, env_blk.size - k_on)[-k_on])
     burst_snr_db = float(20.0 * np.log10(max(env_peak, 1e-6) / max(noise_ref, 1e-6)))
 
+    sig_thresh = max(noise_ref * 2.5, noise_ref + 0.30 * (env_peak - noise_ref))
     is_continuous_carrier = (raw_cv < 0.32) and (env_med > 1e-4)
-    has_burst_signal = (burst_snr_db >= 10.0) and (env_peak > 1e-4) and (int(np.sum(env_sm > noise_ref * 2.5)) >= 10)
+    has_burst_signal = (burst_snr_db >= 10.0) and (env_peak > 1e-4) and (int(np.sum(env_sm > sig_thresh)) >= k_on)
     if not is_continuous_carrier and not has_burst_signal:
         stats = {
             "signal_detected": False,
@@ -760,8 +766,8 @@ def demodulate_iq_digital(
         active_mask = np.ones(env_sm.shape, dtype=bool)
         env_hi_sig = env_med
     else:
-        sig_pts = env_sm[env_sm > noise_ref * 2.5]
-        env_hi_sig = float(np.percentile(sig_pts, 70)) if sig_pts.size >= 10 else env_peak
+        sig_pts = env_sm[env_sm > sig_thresh]
+        env_hi_sig = float(np.percentile(sig_pts, 70)) if sig_pts.size >= 8 else env_peak
         active_mask = env_sm > max(noise_ref * 2.5, noise_ref + 0.35 * (env_hi_sig - noise_ref))
     env_thresh = 0.5 * (noise_ref + env_hi_sig)
 
@@ -842,13 +848,16 @@ def demodulate_iq_digital(
                 prev = ii
             segments.append((s0, prev + 1))
 
+    max_bits = 2048
     for s0, s1 in segments[:10]:
         seg_len = s1 - s0
         n_bits = int(round(seg_len / max(1.0, bit_samps)))
-        if n_bits < 2 or n_bits > 2048:
+        if n_bits < 2:
             continue
+        take_bits = min(n_bits, max_bits)
+        truncated = n_bits > max_bits
         sampled: list[str] = []
-        for b in range(n_bits):
+        for b in range(take_bits):
             b0 = s0 + int(round(b * bit_samps))
             b1 = min(s1, s0 + int(round((b + 1) * bit_samps)))
             if b1 <= b0:
@@ -861,8 +870,10 @@ def demodulate_iq_digital(
             "start_ms": round((s0 / ch_fs) * 1e3, 2),
             "duration_ms": round((seg_len / ch_fs) * 1e3, 2),
             "bit_count": len(bit_str),
-            "bits": bit_str[:256],
-            "hex": hex_str[:64],
+            "total_bits": n_bits,
+            "truncated": truncated,
+            "bits": bit_str,
+            "hex": hex_str,
         })
 
     # Pulse width histogram summary (us)
@@ -1078,6 +1089,7 @@ def build_server():
                        transcribe: bool = False, language: str = "auto"):
         """Offline pure-NumPy analog demodulator for a saved .cu8 IQ recording (from record_iq).
         Supports wfm, nfm, am, usb, lsb and cw without touching the RTL-SDR hardware.
+        Note: sample_rate_msps must match the rate used by record_iq, as .cu8 files carry no rate metadata.
         Saves a WAV under recordings dir, optionally transcribes speech, and returns an audio spectrogram."""
         iq_path = Path(path).expanduser()
         if not iq_path.is_file():
@@ -1114,7 +1126,8 @@ def build_server():
                             bw_khz: float = 50.0, seconds: float = 3.0):
         """Extract raw binary 0/1 bits, hex payloads, pulse widths (us) and baud rate from OOK/ASK or 2-FSK
         digital signals (unknown remotes, sensors, custom telemetry). Provide EITHER a saved .cu8 `path`
-        (offline) OR `freq_mhz` > 0 (live capture). mode: auto, ook, fsk."""
+        (offline) OR `freq_mhz` > 0 (live capture). mode: auto, ook, fsk.
+        Note: when using `path`, sample_rate_msps must match the rate used by record_iq (.cu8 carries no metadata)."""
         if path:
             iq_path = Path(path).expanduser()
             if not iq_path.is_file():
