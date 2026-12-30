@@ -209,6 +209,43 @@ def test_demodulate_iq_digital_fsk():
     assert img[:4] == b"\x89PNG"
 
 
+def test_demodulate_iq_digital_rejects_noise():
+    fs = 240e3
+    rng = np.random.default_rng(42)
+    n = int(fs * 0.5)
+    iq = (0.15 * (rng.normal(size=n) + 1j * rng.normal(size=n))).astype(np.complex64)
+    for m in ("auto", "ook", "fsk"):
+        stats, bb, bits_wave, ch_fs = s.demodulate_iq_digital(iq, fs, mode=m, bw_hz=80e3)
+        assert stats["signal_detected"] is False
+        assert stats["mode_detected"] == "none"
+        assert stats["bursts_count"] == 0
+        assert stats["bursts"] == []
+        assert stats["baud_rate"] is None
+    img = s.plot_digital_demod(bb, bits_wave, ch_fs, "none", "noise test")
+    assert img[:4] == b"\x89PNG"
+
+
+def test_demodulate_iq_digital_short_ook_burst():
+    fs = 240e3
+    baud = 1000
+    spb = int(fs / baud)
+    pattern = "1010110010110101"  # 16 ms burst inside 2.0 s (~0.8% duty)
+    total = int(fs * 2.0)
+    env = np.zeros(total, dtype=np.float32)
+    start = int(fs * 0.9)
+    wave = np.repeat(np.array([int(c) for c in pattern], dtype=np.float32), spb)
+    env[start: start + wave.size] = wave
+    t = np.arange(total) / fs
+    rng = np.random.default_rng(99)
+    iq = (env * np.exp(2j * np.pi * 10e3 * t) + 0.03 * (rng.normal(size=total) + 1j * rng.normal(size=total))).astype(np.complex64)
+
+    stats, _, _, _ = s.demodulate_iq_digital(iq, fs, offset_hz=10e3, mode="auto", bw_hz=40e3)
+    assert stats["signal_detected"] is True
+    assert stats["mode_detected"] == "ook"
+    assert stats["bursts_count"] == 1
+    assert stats["bursts"][0]["bits"] == pattern
+
+
 def test_scan_tv_channels_flags_analog_and_wideband():
     f = np.arange(470e6, 790e6, 80e3)
     rng = np.random.default_rng(4)

@@ -726,15 +726,44 @@ def demodulate_iq_digital(
     sm_len = max(3, min(15, int(round(ch_fs * 30e-6)) | 1))
     env_sm = np.convolve(env, np.ones(sm_len, dtype=np.float32) / sm_len, mode="same")
 
+    # Rayleigh complex Gaussian noise has raw CV ~0.52; a constant-envelope carrier has raw CV < 0.32
+    raw_cv = float(np.std(env) / max(1e-6, float(np.mean(env))))
     env_low = float(np.percentile(env_sm, 20))
-    env_high = float(np.percentile(env_sm, 95))
-    env_thresh = 0.5 * (env_low + env_high)
-    env_all_cv = float(np.std(env_sm) / max(1e-6, float(np.mean(env_sm))))
-    # Constant-envelope continuous carrier (e.g. continuous FSK): env_high ~ env_low
-    if env_high > 1e-5 and env_all_cv < 0.30 and (env_high - env_low) < 0.5 * env_high:
+    env_med = float(np.median(env_sm))
+    noise_ref = min(env_med, env_low * 1.25)
+    env_peak = float(np.percentile(env_sm, 99.9))
+    burst_snr_db = float(20.0 * np.log10(max(env_peak, 1e-6) / max(noise_ref, 1e-6)))
+
+    is_continuous_carrier = (raw_cv < 0.32) and (env_med > 1e-4)
+    has_burst_signal = (burst_snr_db >= 10.0) and (env_peak > 1e-4) and (int(np.sum(env_sm > noise_ref * 2.5)) >= 10)
+    if not is_continuous_carrier and not has_burst_signal:
+        stats = {
+            "signal_detected": False,
+            "mode_detected": "none",
+            "snr_db": round(burst_snr_db, 1),
+            "offset_khz": round(offset_hz / 1e3, 2),
+            "bw_khz": round(eff_bw / 1e3, 1),
+            "channel_rate_khz": round(ch_fs / 1e3, 1),
+            "duration_ms": round((z_ch.size / ch_fs) * 1e3, 1),
+            "bit_period_us": None,
+            "baud_rate": None,
+            "fsk_deviation_khz": None,
+            "unit": "amplitude",
+            "pulse_widths_us_sample": [],
+            "bursts_count": 0,
+            "bursts": [],
+            "note": "No digital OOK/FSK signal detected above noise floor.",
+        }
+        return stats, env_sm, np.zeros(env_sm.size, dtype=np.uint8), ch_fs
+
+    if is_continuous_carrier:
         active_mask = np.ones(env_sm.shape, dtype=bool)
+        env_hi_sig = env_med
     else:
-        active_mask = env_sm > max(env_low * 2.0, env_low + 0.35 * (env_high - env_low))
+        sig_pts = env_sm[env_sm > noise_ref * 2.5]
+        env_hi_sig = float(np.percentile(sig_pts, 70)) if sig_pts.size >= 10 else env_peak
+        active_mask = env_sm > max(noise_ref * 2.5, noise_ref + 0.35 * (env_hi_sig - noise_ref))
+    env_thresh = 0.5 * (noise_ref + env_hi_sig)
 
     inst_f = np.angle(z_ch[1:] * np.conj(z_ch[:-1])).astype(np.float32) * float(ch_fs / (2.0 * np.pi))
     inst_f = np.concatenate(([inst_f[0]], inst_f))
@@ -744,12 +773,15 @@ def demodulate_iq_digital(
     chosen = mode
     fsk_dev_khz = 0.0
     if chosen == "auto":
-        env_active = env_sm[active_mask] if np.any(active_mask) else env_sm
-        env_cv = float(np.std(env_active) / max(1e-6, float(np.mean(env_active))))
-        f_active = inst_f_sm[active_mask] if np.sum(active_mask) >= 16 else inst_f_sm
-        f_spread = float(np.percentile(f_active, 90) - np.percentile(f_active, 10)) / 2.0
-        if f_spread >= 1500.0 and env_cv < 0.35 and float(np.mean(active_mask)) > 0.65:
-            chosen = "fsk"
+        if np.sum(active_mask) >= 32:
+            env_act_raw = env[active_mask]
+            raw_cv_active = float(np.std(env_act_raw) / max(1e-6, float(np.mean(env_act_raw))))
+            f_active = inst_f_sm[active_mask]
+            f_spread = float(np.percentile(f_active, 90) - np.percentile(f_active, 10)) / 2.0
+            if f_spread >= 1500.0 and raw_cv_active < 0.32 and (is_continuous_carrier or float(np.mean(active_mask)) > 0.01):
+                chosen = "fsk"
+            else:
+                chosen = "ook"
         else:
             chosen = "ook"
 
@@ -841,7 +873,9 @@ def demodulate_iq_digital(
     run_us = [round(float(r / ch_fs * 1e6), 1) for r in runs if r >= min_run][:24]
 
     stats = {
+        "signal_detected": True,
         "mode_detected": chosen,
+        "snr_db": round(burst_snr_db, 1),
         "offset_khz": round(offset_hz / 1e3, 2),
         "bw_khz": round(eff_bw / 1e3, 1),
         "channel_rate_khz": round(ch_fs / 1e3, 1),
@@ -1103,7 +1137,11 @@ def build_server():
         stats, bb, bits_wave, ch_fs = await asyncio.to_thread(
             demodulate_iq_digital, iq, fs, off_hz, mode, bw_khz * 1e3
         )
-        img = plot_digital_demod(bb, bits_wave, ch_fs, stats["mode_detected"], f"{title} ({stats['mode_detected'].upper()}, ~{stats['baud_rate']} baud)")
+        if stats["signal_detected"]:
+            plot_title = f"{title} ({stats['mode_detected'].upper()}, ~{stats['baud_rate']} baud)"
+        else:
+            plot_title = f"{title} (no signal, SNR {stats['snr_db']} dB)"
+        img = plot_digital_demod(bb, bits_wave, ch_fs, stats["mode_detected"], plot_title)
         return [json.dumps(stats, indent=1), Image(data=img, format="png")]
 
     modes = {  # rtl_fm modulation, sample rate, audio rate, extra args
