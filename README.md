@@ -50,6 +50,8 @@ In the same run it scanned the FM band, found the one station with speech rather
 | `waterfall` | Captures IQ around a frequency: occupied bandwidth, duty cycle, bursts, SNR, strongest narrow lines | JSON + waterfall image |
 | `listen` | Demodulates WFM / NFM / AM / USB / LSB, saves WAV, transcribes speech with whisper.cpp | JSON + audio spectrogram |
 | `record_iq` | Saves raw `cu8` IQ around a frequency for offline analysis | JSON + file path |
+| `demod_iq` | Pure-NumPy offline analog demodulator (`wfm` / `nfm` / `am` / `usb` / `lsb` / `cw`) for saved `.cu8` IQ files | JSON + WAV + audio spectrogram |
+| `demod_digital` | Extracts raw `0/1` bits, hex payloads, pulse widths (`µs`) and baud rate from `OOK/ASK` or `2-FSK` signals (offline `.cu8` or live) | JSON + bit/waveform image |
 | `activity_monitor` | Repeated sweeps for minutes, finds transmitters that are only on now and then | JSON + frequency × time map |
 | `decode_devices` | Decodes 200+ ISM protocols with rtl_433: weather stations, TPMS, doorbells, meters | JSON |
 | `satellite_passes` | Upcoming Meteor-M (LRPT 137.9 MHz) and ISS (145.800 MHz) passes | JSON |

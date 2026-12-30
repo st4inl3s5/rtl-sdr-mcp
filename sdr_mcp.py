@@ -518,6 +518,373 @@ def plot_activity(ex, f, n_sweeps, thresh_db, title):
     return _png(fig)
 
 
+# ---------------------------------------------------------------- Pure-NumPy IQ demodulation
+
+def load_cu8(path: Path, max_bytes: int = 200 * 1024 * 1024) -> np.ndarray:
+    """Load interleaved unsigned 8-bit IQ (.cu8) as normalized complex64 samples."""
+    if not path.is_file():
+        raise FileNotFoundError(f"IQ file not found: {path}")
+    size = path.stat().st_size
+    if size > max_bytes:
+        raise ValueError(f"IQ file exceeds {max_bytes // (1024 * 1024)} MiB safety limit: {path} ({size} bytes)")
+    raw = np.fromfile(path, dtype=np.uint8)
+    if raw.size < 2:
+        raise ValueError(f"IQ file is empty or too short: {path}")
+    raw = raw[: (raw.size // 2) * 2].astype(np.float32) - 127.5
+    return ((raw[0::2] + 1j * raw[1::2]) / 127.5).astype(np.complex64)
+
+
+def _fir_lowpass(cutoff_hz: float, fs: float, numtaps: int = 63) -> np.ndarray:
+    fc = float(np.clip(cutoff_hz / fs, 1e-4, 0.48))
+    n = np.arange(numtaps, dtype=np.float64) - (numtaps - 1) / 2.0
+    h = np.sinc(2.0 * fc * n) * np.hanning(numtaps)
+    s = float(np.sum(h))
+    return (h / (s if abs(s) > 1e-12 else 1.0)).astype(np.float32)
+
+
+def _lowpass_decimate(z: np.ndarray, fs: float, target_fs: float, cutoff_hz: float) -> tuple[np.ndarray, float]:
+    """Filter with a Hann-sinc FIR and decimate in up to two stages for speed."""
+    cur = np.asarray(z, dtype=np.complex64 if np.iscomplexobj(z) else np.float32)
+    cur_fs = float(fs)
+    total_dec = max(1, int(round(cur_fs / max(1.0, target_fs))))
+    if total_dec <= 1:
+        h = _fir_lowpass(cutoff_hz, cur_fs, numtaps=63)
+        return np.convolve(cur, h, mode="same"), cur_fs
+
+    stages: list[int] = []
+    if total_dec > 20:
+        s1 = int(np.sqrt(total_dec))
+        s1 = max(2, min(s1, total_dec))
+        s2 = max(1, total_dec // s1)
+        stages = [s1, s2] if s2 > 1 else [s1]
+    else:
+        stages = [total_dec]
+
+    for idx, d in enumerate(stages):
+        is_last = idx == len(stages) - 1
+        nyq_cut = 0.40 * (cur_fs / d)
+        cut = min(cutoff_hz, nyq_cut) if is_last else nyq_cut
+        h = _fir_lowpass(cut, cur_fs, numtaps=63 if cur.size >= 128 else max(15, (cur.size // 4) | 1))
+        cur = np.convolve(cur, h, mode="same")[::d]
+        cur_fs /= d
+    return cur, cur_fs
+
+
+def _resample_linear(x: np.ndarray, in_fs: float, out_fs: float) -> np.ndarray:
+    if abs(in_fs - out_fs) < 1.0 or x.size < 2:
+        return x
+    n_out = max(1, int(round(x.size * out_fs / in_fs)))
+    t_in = np.linspace(0.0, 1.0, x.size, endpoint=False)
+    t_out = np.linspace(0.0, 1.0, n_out, endpoint=False)
+    return np.interp(t_out, t_in, x).astype(np.float32)
+
+
+def demodulate_iq_analog(
+    iq: np.ndarray,
+    fs: float,
+    offset_hz: float = 0.0,
+    mode: str = "nfm",
+    bw_hz: float = 0.0,
+    audio_rate: int = 16000,
+) -> tuple[np.ndarray, int, dict]:
+    """Pure-NumPy analog demodulator for complex IQ: wfm, nfm, am, usb, lsb, cw."""
+    mode = mode.lower().strip()
+    valid = ("wfm", "nfm", "am", "usb", "lsb", "cw")
+    if mode not in valid:
+        raise ValueError(f"mode must be one of {list(valid)}")
+
+    if fs <= 0:
+        raise ValueError("fs must be > 0")
+    z = np.asarray(iq, dtype=np.complex64)
+    if z.size < 2:
+        raise ValueError("Not enough IQ samples for analog demodulation.")
+    if mode != "cw":
+        z = z - np.mean(z)  # remove DC spike
+    if abs(offset_hz) > 0.5:
+        n = np.arange(z.size, dtype=np.float64)
+        z = (z * np.exp(-2j * np.pi * offset_hz * n / fs)).astype(np.complex64)
+
+    defaults = {
+        "wfm": (180e3, 240e3),
+        "nfm": (12.5e3, 48e3),
+        "am": (10e3, 48e3),
+        "usb": (2.7e3, 16e3),
+        "lsb": (2.7e3, 16e3),
+        "cw": (0.8e3, 16e3),
+    }
+    def_bw, ch_target_fs = defaults[mode]
+    eff_bw = float(bw_hz) if bw_hz and bw_hz > 0 else def_bw
+
+    if mode in ("wfm", "nfm", "am"):
+        z_ch, ch_fs = _lowpass_decimate(z, fs, ch_target_fs, cutoff_hz=eff_bw * 0.55)
+        if mode in ("wfm", "nfm"):
+            if z_ch.size < 2:
+                audio_raw = np.zeros(1, dtype=np.float32)
+            else:
+                audio_raw = np.angle(z_ch[1:] * np.conj(z_ch[:-1])).astype(np.float32)
+                if mode == "wfm":
+                    # Vectorized 50 us single-pole FM de-emphasis FIR approximation
+                    dt_s = 1.0 / ch_fs
+                    alpha = float(dt_s / (50e-6 + dt_s))
+                    n_taps = max(8, min(512, int(round(8.0 * 50e-6 * ch_fs))))
+                    k = np.arange(n_taps, dtype=np.float64)
+                    h_de = alpha * ((1.0 - alpha) ** k)
+                    h_de = (h_de / np.sum(h_de)).astype(np.float32)
+                    audio_raw = np.convolve(audio_raw, h_de, mode="full")[:audio_raw.size]
+        else:
+            env = np.abs(z_ch).astype(np.float32)
+            audio_raw = env - float(np.mean(env))
+        audio_raw = audio_raw - float(np.mean(audio_raw))
+        audio_lp, lp_fs = _lowpass_decimate(audio_raw, ch_fs, audio_rate, cutoff_hz=min(audio_rate * 0.44, 7000.0))
+        audio = _resample_linear(np.real(audio_lp).astype(np.float32), lp_fs, audio_rate)
+    elif mode in ("usb", "lsb"):
+        half_bw = eff_bw * 0.5
+        z_ch, ch_fs = _lowpass_decimate(z, fs, max(ch_target_fs, eff_bw * 4.0), cutoff_hz=eff_bw * 1.1)
+        n = np.arange(z_ch.size, dtype=np.float64)
+        shift_dir = -1.0 if mode == "usb" else 1.0
+        # Shift target sideband to 0 Hz, low-pass to +/- half_bw, then shift back to audio baseband
+        z_bb = z_ch * np.exp(shift_dir * 2j * np.pi * half_bw * n / ch_fs)
+        h_sb = _fir_lowpass(half_bw, ch_fs, numtaps=63 if z_bb.size >= 128 else max(15, (z_bb.size // 4) | 1))
+        z_sb = np.convolve(z_bb, h_sb, mode="same")
+        z_audio = z_sb * np.exp(-shift_dir * 2j * np.pi * half_bw * n / ch_fs)
+        audio_raw = np.real(z_audio).astype(np.float32)
+        audio = _resample_linear(audio_raw, ch_fs, audio_rate)
+    else:  # cw
+        bfo_hz = 700.0
+        z_ch, ch_fs = _lowpass_decimate(z, fs, ch_target_fs, cutoff_hz=max(200.0, eff_bw * 0.6))
+        n = np.arange(z_ch.size, dtype=np.float64)
+        audio_raw = np.real(z_ch * np.exp(2j * np.pi * bfo_hz * n / ch_fs)).astype(np.float32)
+        audio = _resample_linear(audio_raw, ch_fs, audio_rate)
+
+    audio = np.nan_to_num(audio, nan=0.0, posinf=0.0, neginf=0.0)
+    peak = float(np.max(np.abs(audio))) if audio.size else 0.0
+    if peak > 1e-8:
+        audio = audio * (24000.0 / peak)
+    rms = float(np.sqrt(np.mean(audio ** 2))) if audio.size else 0.0
+    meta = {
+        "mode": mode,
+        "offset_khz": round(offset_hz / 1e3, 2),
+        "bw_khz": round(eff_bw / 1e3, 2),
+        "audio_rate_hz": audio_rate,
+        "duration_s": round(audio.size / float(audio_rate), 2),
+        "audio_rms": round(rms, 1),
+    }
+    return audio.astype(np.float32), audio_rate, meta
+
+
+def _estimate_bit_period_samples(bits: np.ndarray, ch_fs: float) -> float:
+    """Estimate the fundamental bit/symbol period in samples from run-lengths."""
+    if bits.size < 4:
+        return max(1.0, ch_fs / 1000.0)
+    changes = np.flatnonzero(bits[1:] != bits[:-1]) + 1
+    bounds = np.concatenate(([0], changes, [bits.size]))
+    runs = np.diff(bounds)
+    # Drop leading/trailing idle segments and tiny glitch runs (< 35 us)
+    min_run = max(2, int(round(ch_fs * 35e-6)))
+    interior = runs[1:-1] if runs.size > 2 else runs
+    valid = interior[interior >= min_run]
+    if valid.size == 0:
+        valid = runs[runs >= 2]
+    if valid.size == 0:
+        return max(1.0, ch_fs / 1000.0)
+    # Cluster around the shortest reliable pulse (p15..p30)
+    short_ref = float(np.percentile(valid, 20))
+    cluster = valid[(valid >= short_ref * 0.65) & (valid <= short_ref * 1.45)]
+    return float(np.median(cluster)) if cluster.size else short_ref
+
+
+def demodulate_iq_digital(
+    iq: np.ndarray,
+    fs: float,
+    offset_hz: float = 0.0,
+    mode: str = "auto",
+    bw_hz: float = 50e3,
+) -> tuple[dict, np.ndarray, np.ndarray, float]:
+    """Extract raw 0/1 bits, pulse widths (us), baud rate, and bursts from OOK/ASK or 2-FSK IQ."""
+    mode = mode.lower().strip()
+    if mode not in ("auto", "ook", "fsk"):
+        raise ValueError("mode must be one of auto, ook, fsk")
+
+    if fs <= 0:
+        raise ValueError("fs must be > 0")
+    z = np.asarray(iq, dtype=np.complex64)
+    if z.size < 32:
+        raise ValueError("Not enough IQ samples for digital demodulation.")
+    z = z - np.mean(z)
+    if abs(offset_hz) > 0.5:
+        n = np.arange(z.size, dtype=np.float64)
+        z = (z * np.exp(-2j * np.pi * offset_hz * n / fs)).astype(np.complex64)
+
+    eff_bw = float(np.clip(bw_hz, 8e3, 400e3))
+    target_fs = float(np.clip(eff_bw * 2.2, 64e3, 160e3))
+    z_ch, ch_fs = _lowpass_decimate(z, fs, target_fs, cutoff_hz=eff_bw * 0.55)
+    if z_ch.size < 32:
+        raise ValueError("Not enough IQ samples after filtering for digital demodulation.")
+
+    env = np.abs(z_ch).astype(np.float32)
+    # Smooth envelope lightly (~30 us)
+    sm_len = max(3, min(15, int(round(ch_fs * 30e-6)) | 1))
+    env_sm = np.convolve(env, np.ones(sm_len, dtype=np.float32) / sm_len, mode="same")
+
+    env_low = float(np.percentile(env_sm, 20))
+    env_high = float(np.percentile(env_sm, 95))
+    env_thresh = 0.5 * (env_low + env_high)
+    env_all_cv = float(np.std(env_sm) / max(1e-6, float(np.mean(env_sm))))
+    # Constant-envelope continuous carrier (e.g. continuous FSK): env_high ~ env_low
+    if env_high > 1e-5 and env_all_cv < 0.30 and (env_high - env_low) < 0.5 * env_high:
+        active_mask = np.ones(env_sm.shape, dtype=bool)
+    else:
+        active_mask = env_sm > max(env_low * 2.0, env_low + 0.35 * (env_high - env_low))
+
+    inst_f = np.angle(z_ch[1:] * np.conj(z_ch[:-1])).astype(np.float32) * float(ch_fs / (2.0 * np.pi))
+    inst_f = np.concatenate(([inst_f[0]], inst_f))
+    inst_f_sm = np.convolve(inst_f, np.ones(sm_len, dtype=np.float32) / sm_len, mode="same")
+
+    # Auto-classify OOK vs 2-FSK
+    chosen = mode
+    fsk_dev_khz = 0.0
+    if chosen == "auto":
+        env_active = env_sm[active_mask] if np.any(active_mask) else env_sm
+        env_cv = float(np.std(env_active) / max(1e-6, float(np.mean(env_active))))
+        f_active = inst_f_sm[active_mask] if np.sum(active_mask) >= 16 else inst_f_sm
+        f_spread = float(np.percentile(f_active, 90) - np.percentile(f_active, 10)) / 2.0
+        if f_spread >= 1500.0 and env_cv < 0.35 and float(np.mean(active_mask)) > 0.65:
+            chosen = "fsk"
+        else:
+            chosen = "ook"
+
+    if chosen == "ook":
+        trace = env_sm
+        bits = (env_sm >= env_thresh).astype(np.uint8)
+        unit_label = "amplitude"
+    else:
+        trace = inst_f_sm / 1e3  # kHz
+        f_ref = inst_f_sm[active_mask] if np.sum(active_mask) >= 16 else inst_f_sm
+        f_lo = float(np.percentile(f_ref, 10))
+        f_hi = float(np.percentile(f_ref, 90))
+        f_mid = 0.5 * (f_lo + f_hi)
+        fsk_dev_khz = round(abs(f_hi - f_lo) / 2000.0, 2)
+        bits = ((inst_f_sm >= f_mid) & active_mask).astype(np.uint8)
+        # If the whole capture is active constant-envelope FSK, ignore strict active_mask clipping
+        if float(np.mean(active_mask)) > 0.75:
+            bits = (inst_f_sm >= f_mid).astype(np.uint8)
+        unit_label = "kHz"
+
+    # Estimate bit period and baud rate
+    if chosen == "fsk":
+        f_changes = np.flatnonzero(bits[1:] != bits[:-1]) + 1
+        bit_samps = _estimate_bit_period_samples(bits, ch_fs) if f_changes.size >= 2 else max(1.0, ch_fs / 1000.0)
+    else:
+        bit_samps = _estimate_bit_period_samples(bits, ch_fs)
+    bit_us = (bit_samps / ch_fs) * 1e6
+    baud = round(1e6 / max(1.0, bit_us), 1)
+
+    # Burst slicing: group regions separated by > 6 bit periods of silence
+    bursts_out: list[dict] = []
+    if chosen == "ook":
+        gap_samps = max(8, int(round(bit_samps * 6.0)))
+        on_idx = np.flatnonzero(bits > 0)
+        segments: list[tuple[int, int]] = []
+        if on_idx.size:
+            s0 = int(on_idx[0])
+            prev = s0
+            for idx in on_idx[1:]:
+                ii = int(idx)
+                if ii - prev > gap_samps:
+                    segments.append((s0, prev + 1))
+                    s0 = ii
+                prev = ii
+            segments.append((s0, prev + 1))
+    else:
+        gap_samps = max(8, int(round(bit_samps * 6.0)))
+        on_idx = np.flatnonzero(active_mask)
+        segments = []
+        if on_idx.size:
+            s0 = int(on_idx[0])
+            prev = s0
+            for idx in on_idx[1:]:
+                ii = int(idx)
+                if ii - prev > gap_samps:
+                    segments.append((s0, prev + 1))
+                    s0 = ii
+                prev = ii
+            segments.append((s0, prev + 1))
+
+    for s0, s1 in segments[:10]:
+        seg_len = s1 - s0
+        n_bits = int(round(seg_len / max(1.0, bit_samps)))
+        if n_bits < 2 or n_bits > 2048:
+            continue
+        sampled: list[str] = []
+        for b in range(n_bits):
+            b0 = s0 + int(round(b * bit_samps))
+            b1 = min(s1, s0 + int(round((b + 1) * bit_samps)))
+            if b1 <= b0:
+                continue
+            sampled.append("1" if float(np.mean(bits[b0:b1])) >= 0.5 else "0")
+        bit_str = "".join(sampled)
+        pad_len = ((len(bit_str) + 3) // 4) * 4
+        hex_str = hex(int(bit_str.ljust(pad_len, "0"), 2))[2:].upper().zfill(pad_len // 4) if bit_str else ""
+        bursts_out.append({
+            "start_ms": round((s0 / ch_fs) * 1e3, 2),
+            "duration_ms": round((seg_len / ch_fs) * 1e3, 2),
+            "bit_count": len(bit_str),
+            "bits": bit_str[:256],
+            "hex": hex_str[:64],
+        })
+
+    # Pulse width histogram summary (us)
+    changes = np.flatnonzero(bits[1:] != bits[:-1]) + 1
+    bounds = np.concatenate(([0], changes, [bits.size]))
+    runs = np.diff(bounds)
+    min_run = max(2, int(round(ch_fs * 35e-6)))
+    run_us = [round(float(r / ch_fs * 1e6), 1) for r in runs if r >= min_run][:24]
+
+    stats = {
+        "mode_detected": chosen,
+        "offset_khz": round(offset_hz / 1e3, 2),
+        "bw_khz": round(eff_bw / 1e3, 1),
+        "channel_rate_khz": round(ch_fs / 1e3, 1),
+        "duration_ms": round((z_ch.size / ch_fs) * 1e3, 1),
+        "bit_period_us": round(bit_us, 1),
+        "baud_rate": baud,
+        "fsk_deviation_khz": fsk_dev_khz if chosen == "fsk" else None,
+        "unit": unit_label,
+        "pulse_widths_us_sample": run_us,
+        "bursts_count": len(bursts_out),
+        "bursts": bursts_out,
+    }
+    return stats, trace, bits, ch_fs
+
+
+def plot_digital_demod(baseband: np.ndarray, bits_wave: np.ndarray, ch_fs: float, mode: str, title: str) -> bytes:
+    plt = _plt()
+    # Zoom onto at most 60 ms around the start of activity for crisp visual inspection
+    on_idx = np.flatnonzero(bits_wave > 0)
+    if on_idx.size:
+        s0 = max(0, int(on_idx[0]) - int(ch_fs * 0.002))
+        s1 = min(baseband.size, s0 + int(ch_fs * 0.06))
+    else:
+        s0, s1 = 0, min(baseband.size, int(ch_fs * 0.06))
+    t_ms = (np.arange(s1 - s0) + s0) / ch_fs * 1e3
+    bb_seg = baseband[s0:s1]
+    bit_seg = bits_wave[s0:s1]
+
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(10, 4.4), dpi=100, sharex=True)
+    _dark(fig, ax1)
+    _dark(fig, ax2)
+    ax1.plot(t_ms, bb_seg, color="#38bdf8", lw=0.9)
+    ax1.set_ylabel("Freq (kHz)" if mode == "fsk" else "Envelope")
+    ax1.set_title(title)
+    ax2.step(t_ms, bit_seg, where="post", color="#34d399", lw=1.2)
+    ax2.set_ylim(-0.15, 1.15)
+    ax2.set_yticks([0, 1])
+    ax2.set_ylabel("Bit (0 / 1)")
+    ax2.set_xlabel("time, ms")
+    fig.tight_layout()
+    return _png(fig)
+
+
 # ---------------------------------------------------------------- MCP server
 
 INSTRUCTIONS = """You control a real RTL-SDR radio receiver (receive only). Ask the user to confirm that the
@@ -528,7 +895,8 @@ The configured PPM correction is applied to every tune, so reported frequencies 
 A good workflow: survey (scan_band for TV/FM channel tables, spectrum_sweep for a raw sweep) -> watch over time
 (activity_monitor) -> inspect the signal shape
 (waterfall; peaks lists narrow carriers/lines) -> demodulate, listen and transcribe (listen) ->
-save raw IQ for offline work (record_iq) -> decode known devices (decode_devices).
+save raw IQ for offline work (record_iq) -> offline analog demodulation (demod_iq) or raw OOK/2-FSK bit
+extraction (demod_digital) -> decode known devices (decode_devices).
 Cheap dongles produce spurs: a narrow, steady, unmodulated line that never changes is usually an artifact;
 verify with a waterfall. Whisper transcripts of music, noise or data signals are often hallucinated, so
 cross-check against the audio spectrogram. Form hypotheses, test them, and state your confidence."""
@@ -669,6 +1037,74 @@ def build_server():
         return json.dumps({"center_mhz": center_mhz, "sample_rate_msps": round(rate / 1e6, 3),
                            "seconds": round(size / 2 / rate, 2), "samples": size // 2,
                            "path": str(path), "ppm_correction": PPM}, indent=1)
+
+    @mcp.tool()
+    async def demod_iq(path: str, mode: str = "nfm", offset_khz: float = 0.0,
+                       sample_rate_msps: float = 2.4, bw_khz: float = 0.0,
+                       transcribe: bool = False, language: str = "auto"):
+        """Offline pure-NumPy analog demodulator for a saved .cu8 IQ recording (from record_iq).
+        Supports wfm, nfm, am, usb, lsb and cw without touching the RTL-SDR hardware.
+        Saves a WAV under recordings dir, optionally transcribes speech, and returns an audio spectrogram."""
+        iq_path = Path(path).expanduser()
+        if not iq_path.is_file():
+            raise FileNotFoundError(f"IQ file not found: {iq_path}")
+        fs = min(max(sample_rate_msps, 0.25), 3.2) * 1e6
+        DATA.mkdir(parents=True, exist_ok=True)
+        iq = await asyncio.to_thread(load_cu8, iq_path)
+        audio, out_rate, meta = await asyncio.to_thread(
+            demodulate_iq_analog, iq, fs, offset_khz * 1e3, mode, bw_khz * 1e3, 16000
+        )
+        safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", iq_path.stem).strip("._")[:60] or "iq"
+        wav = DATA / f"{stamp()}_{safe_stem}_{mode}.wav"
+        a, final_rate = write_wav(wav, audio, out_rate)
+        info = {**meta, "source_iq": str(iq_path), "wav": str(wav)}
+        if transcribe and len(a) > final_rate:
+            whisper = whisper_bin()
+            if whisper and WHISPER_MODEL.exists():
+                r = await asyncio.to_thread(
+                    subprocess.run,
+                    [whisper, "-m", str(WHISPER_MODEL), "-l", language, "-nt", "-np", "-f", str(wav)],
+                    capture_output=True, text=True, timeout=240,
+                )
+                info["transcript"] = " ".join(r.stdout.split()) or "(no speech recognised)"
+            else:
+                info["transcript"] = "(transcription unavailable: install whisper.cpp and set WHISPER_CLI/WHISPER_MODEL)"
+        out = [json.dumps(info, ensure_ascii=False, indent=1)]
+        if len(a) > 2048:
+            out.append(Image(data=plot_audio(a, final_rate, f"IQ demod {iq_path.name} ({mode}, {offset_khz:+.1f} kHz)"), format="png"))
+        return out
+
+    @mcp.tool()
+    async def demod_digital(path: str = "", freq_mhz: float = 0.0, mode: str = "auto",
+                            offset_khz: float = 0.0, sample_rate_msps: float = 2.4,
+                            bw_khz: float = 50.0, seconds: float = 3.0):
+        """Extract raw binary 0/1 bits, hex payloads, pulse widths (us) and baud rate from OOK/ASK or 2-FSK
+        digital signals (unknown remotes, sensors, custom telemetry). Provide EITHER a saved .cu8 `path`
+        (offline) OR `freq_mhz` > 0 (live capture). mode: auto, ook, fsk."""
+        if path:
+            iq_path = Path(path).expanduser()
+            if not iq_path.is_file():
+                raise FileNotFoundError(f"IQ file not found: {iq_path}")
+            fs = min(max(sample_rate_msps, 0.25), 3.2) * 1e6
+            iq = await asyncio.to_thread(load_cu8, iq_path)
+            off_hz = offset_khz * 1e3
+            title = f"Digital demod {iq_path.name}"
+        elif freq_mhz > 0:
+            check_freq(freq_mhz)
+            seconds = min(max(seconds, 0.5), 15.0)
+            fs = 2.048e6
+            async with lock:
+                iq, tune = await asyncio.to_thread(capture_iq, freq_mhz * 1e6, fs, seconds)
+            off_hz = (freq_mhz * 1e6 - tune) + offset_khz * 1e3
+            title = f"Digital demod {freq_mhz} MHz"
+        else:
+            raise ValueError("Provide either `path` (.cu8 IQ file) or `freq_mhz` > 0 for live capture.")
+
+        stats, bb, bits_wave, ch_fs = await asyncio.to_thread(
+            demodulate_iq_digital, iq, fs, off_hz, mode, bw_khz * 1e3
+        )
+        img = plot_digital_demod(bb, bits_wave, ch_fs, stats["mode_detected"], f"{title} ({stats['mode_detected'].upper()}, ~{stats['baud_rate']} baud)")
+        return [json.dumps(stats, indent=1), Image(data=img, format="png")]
 
     modes = {  # rtl_fm modulation, sample rate, audio rate, extra args
         "wfm": ("fm", 200000, 32000, ["-E", "deemp"]),

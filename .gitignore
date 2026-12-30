@@ -8,4 +8,5 @@ dist/
 *.wav
 *.raw
 *.u8
+*.cu8
 *.jsonl

@@ -87,7 +87,126 @@ def test_server_registers_tools():
     mcp = s.build_server()
     names = {t.name for t in asyncio.run(mcp.list_tools())}
     assert {"sdr_info", "spectrum_sweep", "waterfall", "listen", "activity_monitor",
-            "decode_devices", "satellite_passes", "record_iq", "scan_band"} <= names
+            "decode_devices", "satellite_passes", "record_iq", "scan_band",
+            "demod_iq", "demod_digital"} <= names
+
+
+def test_demodulate_iq_analog_am_and_fm():
+    fs = 240e3
+    t = np.arange(int(fs * 0.5)) / fs
+    f_audio = 1000.0
+    msg = np.sin(2 * np.pi * f_audio * t)
+
+    # AM at +25 kHz offset
+    iq_am = ((1.0 + 0.6 * msg) * np.exp(2j * np.pi * 25e3 * t)).astype(np.complex64)
+    a_am, rate_am, meta_am = s.demodulate_iq_analog(iq_am, fs, offset_hz=25e3, mode="am", bw_hz=12e3)
+    freqs_am = np.fft.rfftfreq(a_am.size, d=1.0 / rate_am)
+    dom_am = freqs_am[np.argmax(np.abs(np.fft.rfft(a_am * np.hanning(a_am.size))))]
+    assert meta_am["mode"] == "am"
+    assert abs(dom_am - f_audio) < 40.0
+
+    # NFM at -20 kHz offset (deviation 3 kHz)
+    phase = 2 * np.pi * (3e3 / f_audio) * (-np.cos(2 * np.pi * f_audio * t))
+    iq_fm = np.exp(1j * (2 * np.pi * (-20e3) * t + phase)).astype(np.complex64)
+    a_fm, rate_fm, meta_fm = s.demodulate_iq_analog(iq_fm, fs, offset_hz=-20e3, mode="nfm", bw_hz=16e3)
+    freqs_fm = np.fft.rfftfreq(a_fm.size, d=1.0 / rate_fm)
+    dom_fm = freqs_fm[np.argmax(np.abs(np.fft.rfft(a_fm * np.hanning(a_fm.size))))]
+    assert meta_fm["mode"] == "nfm"
+    assert abs(dom_fm - f_audio) < 40.0
+
+
+def test_demodulate_iq_analog_wfm():
+    fs = 480e3
+    t = np.arange(int(fs * 0.4)) / fs
+    f_audio = 1000.0
+    dev = 75e3
+    phase = 2 * np.pi * (dev / f_audio) * (-np.cos(2 * np.pi * f_audio * t))
+    iq_wfm = np.exp(1j * phase).astype(np.complex64)
+    a_wfm, rate_wfm, meta_wfm = s.demodulate_iq_analog(iq_wfm, fs, offset_hz=0.0, mode="wfm", bw_hz=180e3)
+    freqs_wfm = np.fft.rfftfreq(a_wfm.size, d=1.0 / rate_wfm)
+    dom_wfm = freqs_wfm[np.argmax(np.abs(np.fft.rfft(a_wfm * np.hanning(a_wfm.size))))]
+    assert meta_wfm["mode"] == "wfm"
+    assert abs(dom_wfm - f_audio) < 40.0
+
+
+def test_load_cu8_roundtrip_and_size_limit(tmp_path):
+    p = tmp_path / "sample.cu8"
+    # [I0, Q0, I1, Q1] -> (127.5, 127.5) ~ 0, (255, 0) ~ (1, -1)
+    np.array([128, 128, 255, 0], dtype=np.uint8).tofile(p)
+    iq = s.load_cu8(p)
+    assert iq.dtype == np.complex64 and iq.size == 2
+    assert abs(iq[0]) < 0.02
+    assert abs(iq[1].real - 1.0) < 0.02 and abs(iq[1].imag + 1.0) < 0.02
+    with pytest.raises(FileNotFoundError):
+        s.load_cu8(tmp_path)
+    with pytest.raises(ValueError, match="safety limit"):
+        s.load_cu8(p, max_bytes=2)
+
+
+def test_demodulate_iq_analog_usb_lsb_cw():
+    fs = 64e3
+    t = np.arange(int(fs * 0.4)) / fs
+
+    # USB: tone at +1200 Hz should demodulate cleanly near 1200 Hz
+    iq_usb = np.exp(2j * np.pi * 1200.0 * t).astype(np.complex64)
+    a_usb, rate, _ = s.demodulate_iq_analog(iq_usb, fs, mode="usb", bw_hz=2700.0)
+    dom_usb = np.fft.rfftfreq(a_usb.size, 1.0 / rate)[np.argmax(np.abs(np.fft.rfft(a_usb * np.hanning(a_usb.size))))]
+    assert abs(dom_usb - 1200.0) < 60.0
+
+    # LSB: tone at -1200 Hz should demodulate cleanly near 1200 Hz
+    iq_lsb = np.exp(2j * np.pi * -1200.0 * t).astype(np.complex64)
+    a_lsb, rate, _ = s.demodulate_iq_analog(iq_lsb, fs, mode="lsb", bw_hz=2700.0)
+    dom_lsb = np.fft.rfftfreq(a_lsb.size, 1.0 / rate)[np.argmax(np.abs(np.fft.rfft(a_lsb * np.hanning(a_lsb.size))))]
+    assert abs(dom_lsb - 1200.0) < 60.0
+
+    # CW: carrier at 0 Hz mixes to 700 Hz beat tone
+    iq_cw = np.ones_like(t, dtype=np.complex64)
+    a_cw, rate, _ = s.demodulate_iq_analog(iq_cw, fs, mode="cw", bw_hz=800.0)
+    dom_cw = np.fft.rfftfreq(a_cw.size, 1.0 / rate)[np.argmax(np.abs(np.fft.rfft(a_cw * np.hanning(a_cw.size))))]
+    assert abs(dom_cw - 700.0) < 40.0
+
+
+def test_demodulate_iq_digital_ook():
+    fs = 240e3
+    baud = 2000
+    spb = int(fs / baud)
+    pattern = "1010110010110101"
+    idle = np.zeros(spb * 12, dtype=np.float32)
+    wave = np.repeat(np.array([int(c) for c in pattern], dtype=np.float32), spb)
+    env = np.concatenate([idle, wave, idle])
+    t = np.arange(env.size) / fs
+    rng = np.random.default_rng(7)
+    iq = (env * np.exp(2j * np.pi * 15e3 * t) + 0.02 * (rng.normal(size=t.size) + 1j * rng.normal(size=t.size))).astype(np.complex64)
+
+    stats, bb, bits_wave, ch_fs = s.demodulate_iq_digital(iq, fs, offset_hz=15e3, mode="auto", bw_hz=40e3)
+    assert stats["mode_detected"] == "ook"
+    assert abs(stats["baud_rate"] - baud) / baud < 0.15
+    assert stats["bursts_count"] >= 1
+    assert stats["bursts"][0]["bits"] == pattern
+    img = s.plot_digital_demod(bb, bits_wave, ch_fs, "ook", "test ook")
+    assert img[:4] == b"\x89PNG"
+
+
+def test_demodulate_iq_digital_fsk():
+    fs = 240e3
+    baud = 2400
+    spb = int(fs / baud)
+    dev = 10e3
+    pattern = "1010110011100101"
+    sym = np.repeat(np.array([1.0 if c == "1" else -1.0 for c in pattern], dtype=np.float64), spb)
+    # 2x pattern so plenty of transitions exist
+    sym = np.concatenate([sym, sym])
+    phase = 2 * np.pi * np.cumsum(sym * dev) / fs
+    rng = np.random.default_rng(8)
+    iq = (np.exp(1j * phase) + 0.03 * (rng.normal(size=sym.size) + 1j * rng.normal(size=sym.size))).astype(np.complex64)
+
+    stats, bb, bits_wave, ch_fs = s.demodulate_iq_digital(iq, fs, offset_hz=0.0, mode="auto", bw_hz=60e3)
+    assert stats["mode_detected"] == "fsk"
+    assert abs(stats["fsk_deviation_khz"] - 10.0) < 2.5
+    assert abs(stats["baud_rate"] - baud) / baud < 0.15
+    assert pattern in stats["bursts"][0]["bits"]
+    img = s.plot_digital_demod(bb, bits_wave, ch_fs, "fsk", "test fsk")
+    assert img[:4] == b"\x89PNG"
 
 
 def test_scan_tv_channels_flags_analog_and_wideband():
